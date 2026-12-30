@@ -41,6 +41,8 @@ from .migration import migrate_config
 from .models import MediaList, MediaMember, Source, positive_id, validate_bindings
 from .requests import ProviderCalls
 from .sync import Publisher
+from .series import UnsafeSeries
+from .series_sync import SeriesSync
 from .library_sync import LibrarySyncBatcher, transfer_keys, expected_for
 from .messages import diagnostic, public_diagnostics
 from .import_export import DEFAULT_TRAKT_CLIENT_ID, export_document, import_trakt_list, parse_standard_file
@@ -83,7 +85,7 @@ class MediaLibraryPlaylistManager(_PluginBase):
         "支持 Emby、Jellyfin、Plex，自动同步到合集或播放列表，自定义播放顺序。"
     )
     plugin_icon = "medialibraryplaylistmanager.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.1.3"
     plugin_author = "demigody"
     author_url = "https://github.com/demigody"
     plugin_config_prefix = "medialibraryplaylistmanager_"
@@ -113,6 +115,7 @@ class MediaLibraryPlaylistManager(_PluginBase):
         self._history_revision, self._history_error = 0, ""
         self._timer = None
         self._library_sync = None
+        self._series = self._series_batch = None
 
     def init_plugin(self, config=None):
         # A reload cancels the old generation but must retain its domain and
@@ -185,6 +188,11 @@ class MediaLibraryPlaylistManager(_PluginBase):
         self._jellyfin_sessions = JellyfinSessions(lambda: self.get_data("jellyfin_sessions"), save_sessions,
             cancelled=generation.is_set)
         self._library_sync = LibrarySyncBatcher(self._library_attempt, self._record_library_job)
+        try:
+            self._series = SeriesSync(self)
+            self._series_batch = LibrarySyncBatcher(self._series_attempt, self._record_library_job)
+        except Exception:
+            self._series = self._series_batch = None
 
     def _retain_bindings(self, config):
         if config.get("schema_version") != 3:
@@ -241,6 +249,8 @@ class MediaLibraryPlaylistManager(_PluginBase):
             self._calls.stop()
             if self._library_sync:
                 self._library_sync.stop()
+            if self._series_batch:
+                self._series_batch.stop()
             if self._jellyfin_sessions:
                 self._jellyfin_sessions.stop()
             if self._timer:
@@ -1282,11 +1292,94 @@ class MediaLibraryPlaylistManager(_PluginBase):
                 results.append({**result, "key": key})
         return results
 
+    def api_series_status(self):
+        """
+        提供管理员可见的当前授权和恢复记录。
+        """
+        try:
+            return {"success": True, **self._series.status()}
+        except Exception:
+            return failure("系列状态不可用，请检查存储", "unavailable")
+
+    @nonblocking_edit
+    def api_series(self, payload: dict = Body(...)):
+        """
+        复用发布互斥和任务查询，避免全库预览占用 HTTP 请求。
+
+        :param payload: 预览、应用、停用或回滚参数
+        :return: 异步任务编号
+        """
+        if not self._series or self._stop.is_set() or self._binding_error or self._config_error:
+            return failure("系列维护不可用，请检查配置或存储", "unavailable")
+        if payload.get("action") not in ("preview", "apply", "disable", "rollback", "reconcile"):
+            return failure("未知系列操作")
+        if not self._publish_lock.acquire(blocking=False):
+            return failure("已有任务正在执行", "busy")
+        job_id = uuid4().hex
+        with self._job_lock:
+            self._trim_jobs(job_id)
+            self._jobs[job_id] = {"job_id": job_id, "status": "running", "operation": "series"}
+
+        def run():
+            """
+            只向管理员返回脱敏的系列诊断。
+            """
+            try:
+                with self._data_lock:
+                    result = self._series.run(payload)
+                outcome = dict(status="success", series=result)
+            except UnsafeSeries as error:
+                outcome = dict(status="error", reason=str(error))
+            except Exception:
+                outcome = dict(status="error", reason="系列任务未完成，请检查服务和待核对快照")
+            finally:
+                self._publish_lock.release()
+            with self._job_lock:
+                self._jobs[job_id].update(outcome)
+
+        try:
+            threading.Thread(target=run, daemon=True, name="playlist-series").start()
+        except Exception:
+            self._publish_lock.release()
+            with self._job_lock:
+                self._jobs.pop(job_id, None)
+            return failure("系列任务启动失败")
+        return {"success": True, "job_id": job_id}
+
+    def _series_attempt(self, keys, _selected, _first):
+        """
+        入库事件仅用于定位目标系列，实际成员重新读取；不调用片单发布或订阅。
+        """
+        if not self.get_state() or not self._series or not self._series.automatic:
+            return {"cancelled": True}
+        if not self._data_lock.acquire(blocking=False):
+            return None
+        try:
+            if not self._publish_lock.acquire(blocking=False):
+                return None
+            try:
+                plan = self._series.run({}, events=keys)
+                return {"results": [dict(success=not plan["pending"], operation="series",
+                                         library_pending=plan["pending"], applied=plan["applied"],
+                                         skipped=plan["skipped"])], "retry": bool(plan["pending"])}
+            except UnsafeSeries as error:
+                return {"results": [dict(success=False, operation="series", reason=str(error))]}
+            except Exception:
+                return {"results": [dict(success=False, operation="series", reason="系列检查失败，请检查快照")]}
+            finally:
+                self._publish_lock.release()
+        finally:
+            self._data_lock.release()
+
     def refresh(self):
         return self._enqueue(refresh_sources=True) if self.get_state() else {"success": False, "status": "disabled"}
     def on_transfer_complete(self, event):
         if not self.get_state():
             return
+        if self._series and self._series.automatic and self._series_batch:
+            numbers = {key.split(":")[1] for key in transfer_keys(event) if key.startswith("movie:")}
+            if numbers:
+                self._series_batch.notify(numbers, {"series"})
         selected = [item.id for item in self._lists if item.enabled and item.policy.get("publish_on_library")]
         if not selected:
             return
@@ -1328,7 +1421,8 @@ class MediaLibraryPlaylistManager(_PluginBase):
             ("tmdb-collection", "POST", self.api_tmdb_collection), ("server-collection", "POST", self.api_server_collection),
             ("collections", "POST", self.api_collections), ("members", "POST", self.api_members),
             ("publish", "POST", self.api_publish), ("job", "GET", self.api_job), ("history", "GET", self.api_history),
-            ("history", "POST", self.api_delete_history)]
+            ("history", "POST", self.api_delete_history),
+            ("series", "POST", self.api_series), ("series", "GET", self.api_series_status)]
         return [{"path": "/" + path, "endpoint": endpoint, "methods": [method], "auth": "bear",
                  "dependencies": [Depends(_manage_user)]} for path, method, endpoint in routes]
 

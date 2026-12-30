@@ -158,6 +158,23 @@ class Host:
         return record
 
     @staticmethod
+    def movie_detail(tmdb_id: int) -> dict:
+        """
+        只按明确的电影身份读取当前 TMDB 详情，保留原始系列字段。
+
+        :param tmdb_id: 电影编号
+        :return: 经类型和编号校验的电影详情
+        """
+        from app.chain.tmdb import TmdbChain
+        from app.schemas.types import MediaType
+
+        raw = TmdbChain().run_module_strict("tmdb_info", tmdbid=tmdb_id, mtype=MediaType.MOVIE)
+        if (not isinstance(raw, dict) or normalize_type(raw.get("media_type")) != "movie"
+                or type(raw.get("id")) is not int or raw["id"] != tmdb_id):
+            raise ValueError("无法确认电影身份")
+        return raw
+
+    @staticmethod
     def collection(tmdb_id: int) -> list[dict]:
         from app.chain.tmdb import TmdbChain
         chain = TmdbChain()

@@ -260,6 +260,9 @@ class EmbyClient:
             raw = self._request("GET", path, {**params, "StartIndex": len(result), "Limit": self.page_size, "EnableTotalRecordCount": "true"}, timeout=deadline - time.monotonic())
             if not isinstance(raw, dict) or not isinstance(raw.get("Items"), list):
                 raise EmbyAPIError("媒体库返回的分页数据格式无效")
+            start = raw.get("StartIndex", len(result))
+            if type(start) is not int or start != len(result):
+                raise EmbyAPIError("媒体库返回的分页起点不一致")
             count = raw.get("TotalRecordCount")
             if isinstance(count, bool) or not isinstance(count, int) or count < 0:
                 raise EmbyAPIError("媒体库未返回有效的条目总数")

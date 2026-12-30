@@ -5,6 +5,7 @@ import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 import Page from '../src/Page.vue'
+import SeriesMaintenance from '../src/SeriesMaintenance.vue'
 import Config from '../src/Config.vue'
 import AddMedia from '../src/AddMedia.vue'
 import TargetEditor from '../src/TargetEditor.vue'
@@ -1059,5 +1060,98 @@ describe('lightweight host actions', () => {
     const action = render(MediaActions, { api, context: { media: { ...series, type: 'Episode' } } })
     await flushPromises(); expect(api.get).not.toHaveBeenCalled(); expect(action.text()).toContain('不是电影/整部电视剧')
     expect(button(action, '管理片单').exists()).toBe(true)
+  })
+})
+
+describe('TMDB 系列维护', () => {
+  it('仅在入库维护和试迁同时开启时提示，仍可预览', async () => {
+    let automatic = { selection: { server_id: 'one', library_ids: ['7'], series_ids: [] } }
+    const request = vi.fn(async (method, route) => route === 'libraries'
+      ? { items: [{ id: '7', collection_type: 'movies' }] } : { automatic })
+    const panel = render(SeriesMaintenance, { request, servers: [{ kind: 'emby', id: 'one' }] })
+    panel.element.open = true
+    await panel.trigger('toggle'); await flushPromises()
+    const warning = '入库维护已开启，可预览，不能应用试迁'
+    expect(panel.text()).not.toContain(warning)
+    panel.findAllComponents(components.VSelect)[0].vm.$emit('update:modelValue', 'one')
+    await flushPromises()
+    panel.findAllComponents(components.VSelect)[1].vm.$emit('update:modelValue', ['7'])
+    const trial = panel.findAllComponents(components.VCheckbox)[0]
+    for (const value of [true, false, true]) {
+      trial.vm.$emit('update:modelValue', value)
+      await flushPromises()
+      expect(panel.text().includes(warning)).toBe(value)
+      expect(button(panel, '预览系列差异').attributes('disabled')).toBeUndefined()
+    }
+    automatic = null
+    await panel.trigger('toggle'); await flushPromises()
+    expect(panel.text()).not.toContain(warning)
+    expect(request.mock.calls.some(([method, route]) => method === 'post' && route === 'series')).toBe(false)
+  })
+  it.each([true, false])('显示查询范围和受阻原因，不可提交未签发令牌的预览 %s', async missing => {
+    const request = vi.fn(async (method, route) => {
+      if (route === 'libraries') return { items: [{ id: '7', collection_type: 'movies' }] }
+      if (route === 'series') return method === 'get' ? {} : { job_id: 'job' }
+      return { status: 'success', series: { blocked: true, token: null,
+        blocked_reason: missing ? '无法判断系列差异' : '试迁只能增补一个已有合集',
+        coverage: { total: 4, outside: 1, confirmed: missing ? 0 : 3, distinct: missing ? 0 : 2,
+          unconfirmed: missing ? 3 : 0 },
+        changes: missing ? [] : [{ action: 'create', name: '系列甲', series: '91', add: [], remove: [] }],
+        skipped: missing ? [{ item: '2', reason: '缺少 TMDB 电影编号' }] : [] } }
+    })
+    const panel = render(SeriesMaintenance, { request, servers: [{ kind: 'emby', id: 'one' }] })
+    panel.element.open = true
+    await panel.trigger('toggle'); await flushPromises()
+    panel.findAllComponents(components.VSelect)[0].vm.$emit('update:modelValue', 'one')
+    await flushPromises()
+    panel.findAllComponents(components.VSelect)[1].vm.$emit('update:modelValue', ['7'])
+    await panel.findAll('input[type="text"]').at(-2).setValue('91')
+    panel.findAllComponents(components.VCheckbox)[0].vm.$emit('update:modelValue', true)
+    await flushPromises()
+    await button(panel, '预览系列差异').trigger('click'); await flushPromises()
+    expect(request).toHaveBeenCalledWith('post', 'series', expect.objectContaining({ trial: true, series_ids: ['91'] }))
+    expect(panel.text()).toContain('电影库共 4 条')
+    expect(panel.text()).toContain(missing ? '无法判断系列差异' : '试迁只能增补一个已有合集')
+    expect(panel.text()).toContain(missing ? '缺少 TMDB 电影编号' : '新建合集无法完整撤销')
+    expect(button(panel, '应用本次预览').attributes('disabled')).toBeDefined()
+  })
+  it('只向选定电影库发起预览，显式接管后仅凭服务端令牌提交', async () => {
+    const api = apiFor(newList('已有片单'))
+    const get = api.get.getMockImplementation()
+    let action
+    api.get.mockImplementation(async path => {
+      if (path.endsWith('/servers')) return { items: [{ id: 'one', kind: 'emby' }, { id: 'other', kind: 'plex' }] }
+      if (path.endsWith('/job')) return { status: 'success', series: action === 'preview'
+        ? { token: 'preview-only', changes: [{ series: '91', name: '系列甲', action: 'adopt',
+          before: { remote_id: '9', name: '原合集', members: { '1': '11' } }, add: ['2'], remove: [],
+          after: { '1': '11', '2': '12' } }], skipped: [] }
+        : { applied: ['one'] } }
+      return get(path)
+    })
+    api.post.mockImplementation(async (path, payload) => {
+      if (path.endsWith('/libraries')) return { items: [{ id: '7', collection_type: 'movies' }, { id: '8', collection_type: 'tvshows' }] }
+      action = payload.action
+      return { job_id: 'work' }
+    })
+    const page = render(Page, { api })
+    await flushPromises()
+    expect(api.post).not.toHaveBeenCalled()
+    const panel = page.find('details.settings-section')
+    panel.element.open = true
+    await panel.trigger('toggle'); await flushPromises()
+    const controls = () => page.findAllComponents(components.VSelect)
+    expect(controls()[0].props('items').map(item => item.id)).toEqual(['one'])
+    controls()[0].vm.$emit('update:modelValue', 'one'); await flushPromises()
+    expect(controls()[1].props('items').map(item => item.id)).toEqual(['7'])
+    controls()[1].vm.$emit('update:modelValue', ['7'])
+    await panel.findAll('input[type="text"]').at(-1).setValue('91=9')
+    await button(panel, '预览系列差异').trigger('click'); await flushPromises()
+    expect(api.post.mock.calls.at(-1)[1]).toEqual({ action: 'preview', server_id: 'one', library_ids: ['7'],
+      series_ids: [], adopt: { '91': '9' }, automatic: false })
+    expect(panel.text()).toContain('增补 2 / 12')
+    expect(button(panel, '应用本次预览').attributes('disabled')).toBeDefined()
+    page.findAllComponents(components.VCheckbox).at(-1).vm.$emit('update:modelValue', true); await flushPromises()
+    await button(panel, '应用本次预览').trigger('click'); await flushPromises()
+    expect(api.post.mock.calls.at(-1)[1]).toEqual({ action: 'apply', token: 'preview-only' })
   })
 })

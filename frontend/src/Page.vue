@@ -5,6 +5,7 @@ import SeasonScope from './SeasonScope.vue'
 import TargetEditor from './TargetEditor.vue'
 import RunResults from './RunResults.vue'
 import RunHistory from './RunHistory.vue'
+import SeriesMaintenance from './SeriesMaintenance.vue'
 import { createClient, errorMessage } from './api'
 import { clone, editableList, mediaKey, mediaTitle, mediaSubtitle, mergeCandidates, newList, removeMember, uid, seasonScopeValid, supportsMediaServer, retrySummary } from './domain'
 
@@ -340,6 +341,7 @@ defineExpose({ open, saveList, refresh, editing, lists, settings, busy: computed
         <div class="setting-save"><VBtn variant="tonal" :loading="savingSettings" :disabled="loading" @click="saveSettings">保存设置</VBtn></div>
       </div>
     </section>
+    <SeriesMaintenance :request="request" :servers="servers" />
     <section class="lists-section">
       <div class="section-heading"><h2>我的片单 <span class="count">{{ lists.length }}</span></h2><div class="action-row"><VBtn variant="outlined" :disabled="loading || saving" @click="openImport('trakt')">导入片单</VBtn><VBtn variant="outlined" :disabled="loading || !lists.length" @click="exportList()">导出全部</VBtn><VBtn variant="outlined" :disabled="hasRunningJob || loading || !!settings.binding_error || !syncableLists.length" @click="startSync()">同步全部</VBtn><VBtn color="primary" variant="outlined" prepend-icon="mdi-plus" :disabled="saving || loading" @click="open()">新建片单</VBtn></div></div>
       <div v-if="!lists.length && !loading" class="empty-state"><VIcon icon="mdi-playlist-plus" size="42" /><h3>从一个片单开始</h3><p>先取个名字，再添加电影、电视剧或 TMDB 合集。</p><VBtn color="primary" variant="outlined" @click="open()">新建片单</VBtn></div>
